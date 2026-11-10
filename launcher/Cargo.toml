@@ -1,0 +1,29 @@
+[package]
+name = "pentagonspeaker-launcher"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Single-file starter for PentagonSpeaker: checks system components, then runs the app"
+
+# Built on its own, not as part of the main package.
+[workspace]
+
+[[bin]]
+name = "PentagonSpeaker"
+path = "src/main.rs"
+
+[dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_Com",
+    "Win32_System_Com_Urlmon",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+strip = true
