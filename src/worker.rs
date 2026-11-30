@@ -15,11 +15,31 @@ pub enum Cmd {
     Release,
     Settings(Settings),
     Retry,
+    // Compare the model files with the copies on the server.
+    CheckModel,
+    // Download and install new copies of the listed model files.
+    UpdateModel(Vec<String>),
+}
+
+// Result of comparing the model files with the server.
+#[derive(Clone, PartialEq)]
+pub enum ModelCheck {
+    Idle,
+    Checking,
+    UpToDate,
+    // Names of the files that changed on the server.
+    Available(Vec<String>),
+    // The server could not be reached.
+    Failed,
+    // The set of model files on the server no longer matches this version.
+    LayoutChanged,
 }
 
 #[derive(Clone, PartialEq)]
 pub enum Status {
     Downloading { file: String, pct: f32 },
+    // Downloading changed model files; the current model keeps working.
+    Updating { file: String, pct: f32 },
     // The model download failed; it is retried automatically.
     Offline,
     // The model is no longer at its download address.
@@ -40,6 +60,7 @@ pub struct Shared {
     pub last_text: String,
     // Bumped whenever the history database changes.
     pub history_rev: u64,
+    pub model_check: ModelCheck,
 }
 
 impl Shared {
@@ -49,6 +70,7 @@ impl Shared {
             note: String::new(),
             last_text: String::new(),
             history_rev: 0,
+            model_check: ModelCheck::Idle,
         }
     }
 }
@@ -236,6 +258,79 @@ impl Worker {
         )
     }
 
+    // Compares the model files with the server on a separate thread, so the
+    // hotkey keeps working while the request is in flight.
+    fn spawn_model_check(&self) {
+        self.update(|s| s.model_check = ModelCheck::Checking);
+        let shared = self.shared.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = match engine::check_updates() {
+                Ok(changed) if changed.is_empty() => ModelCheck::UpToDate,
+                Ok(changed) => ModelCheck::Available(changed),
+                Err(engine::CheckError::LayoutChanged) => ModelCheck::LayoutChanged,
+                Err(engine::CheckError::Network(_)) => ModelCheck::Failed,
+            };
+            if let Ok(mut shared) = shared.lock() {
+                shared.model_check = result;
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    // Downloads the changed files, then swaps them in and reloads the model.
+    // Returns the engine to keep using, or None when the worker must stop.
+    fn update_model(&mut self, engine: Engine, files: Vec<String>) -> Option<Engine> {
+        engine::reset_cancel();
+        let downloaded = engine::download_updates(&files, &|file, pct| {
+            self.set_status(Status::Updating {
+                file: file.to_owned(),
+                pct,
+            });
+        });
+        let pending = match downloaded {
+            Ok(pending) => pending,
+            Err(_) => {
+                let cancelled = engine::download_cancelled();
+                engine::reset_cancel();
+                engine::discard_updates(&files);
+                let note = if cancelled {
+                    tr("Обновление модели отменено", "Model update cancelled")
+                } else {
+                    tr(
+                        "Не удалось скачать обновление модели, работает прежняя",
+                        "Could not download the model update, the current model stays",
+                    )
+                };
+                self.update(|s| {
+                    s.status = Status::Ready;
+                    s.note = note.to_owned();
+                });
+                return Some(engine);
+            }
+        };
+
+        // The files cannot be replaced while the model holds them open.
+        drop(engine);
+        self.set_status(Status::Loading);
+        let applied = pending.apply();
+        let engine = match Engine::load() {
+            Ok(engine) => engine,
+            // Something is missing or broken: fall back to a full download.
+            Err(_) => self.prepare()?,
+        };
+        let note = match applied {
+            Ok(()) => tr("Модель обновлена", "The model was updated").to_owned(),
+            Err(error) => format!("{}: {error}", tr("Ошибка обновления модели", "Model update error")),
+        };
+        self.update(|s| {
+            s.status = Status::Ready;
+            s.note = note;
+            s.model_check = ModelCheck::UpToDate;
+        });
+        Some(engine)
+    }
+
     // Removes history entries that outlived the retention period.
     fn purge_history(&self) {
         if self.settings.retention_hours == 0 {
@@ -258,6 +353,8 @@ impl Worker {
 
         let mut recorder: Option<Recorder> = None;
         self.purge_history();
+        // Checked on every start.
+        self.spawn_model_check();
         loop {
             // Wake up once a minute to apply the history retention period.
             let cmd = match self.rx.recv_timeout(Duration::from_secs(60)) {
@@ -274,6 +371,21 @@ impl Worker {
                     self.purge_history();
                 }
                 Cmd::Retry => {}
+                Cmd::CheckModel => self.spawn_model_check(),
+                Cmd::UpdateModel(files) => {
+                    if recorder.is_none() {
+                        engine = match self.update_model(engine, files) {
+                            Some(engine) => engine,
+                            None => return,
+                        };
+                        // Drop hotkey events that piled up during the update.
+                        while let Ok(cmd) = self.rx.try_recv() {
+                            if let Cmd::Settings(s) = cmd {
+                                self.settings = s;
+                            }
+                        }
+                    }
+                }
                 Cmd::Press => match recorder.take() {
                     None => recorder = self.start_recording(),
                     Some(active) => {

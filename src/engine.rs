@@ -1,5 +1,6 @@
 use crate::audio::TARGET_RATE;
 use crate::settings::data_dir;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,6 +48,10 @@ const CUT_SEARCH_SECONDS: usize = 10;
 // Set when the user cancels the model download.
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 
+pub fn reset_cancel() {
+    CANCELLED.store(false, Ordering::Relaxed);
+}
+
 pub fn cancel_download() {
     CANCELLED.store(true, Ordering::Relaxed);
 }
@@ -78,7 +83,17 @@ fn download_file(
     if target.is_file() {
         return Ok(());
     }
-    let partial = dir.join(format!("{name}.part"));
+    download_to(name, &target, progress)
+}
+
+// Downloads one model file to `target`. The data goes to a ".part" file
+// first, so `target` only ever holds a complete file.
+fn download_to(
+    name: &str,
+    target: &Path,
+    progress: &dyn Fn(&str, f32),
+) -> Result<(), DownloadError> {
+    let partial = PathBuf::from(format!("{}.part", target.display()));
     let url = format!("{}{name}", model_url());
     let mut response = match ureq::get(&url).call() {
         Ok(response) => response,
@@ -123,7 +138,8 @@ fn download_file(
             return Err(format!("{name}: transfer interrupted ({done} of {total} bytes)").into());
         }
     }
-    std::fs::rename(&partial, &target).map_err(|e| DownloadError::Failed(e.to_string()))
+    let _ = std::fs::remove_file(target);
+    std::fs::rename(&partial, target).map_err(|e| DownloadError::Failed(e.to_string()))
 }
 
 pub fn download_model(progress: &dyn Fn(&str, f32)) -> Result<(), DownloadError> {
@@ -134,6 +150,180 @@ pub fn download_model(progress: &dyn Fn(&str, f32)) -> Result<(), DownloadError>
         download_file(name, &dir, progress)?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Model updates: the files at the download address can be replaced by their
+// author. The app remembers which revision of each file it has and compares
+// it with what the server reports.
+
+const MODEL_FILE_LIST_URL: &str =
+    "https://huggingface.co/api/models/istupakov/parakeet-tdt-0.6b-v3-onnx/tree/main";
+const MANIFEST_FILE: &str = "manifest.json";
+
+// File name -> content identifier of the copy on disk.
+type Manifest = BTreeMap<String, String>;
+
+pub enum CheckError {
+    // The server could not be reached or answered with garbage.
+    Network(String),
+    // The server answered, but some of the files the app uses are gone:
+    // the model was rearranged and this version cannot follow it.
+    LayoutChanged,
+}
+
+struct RemoteFile {
+    id: String,
+    size: u64,
+}
+
+fn remote_files() -> Result<BTreeMap<String, RemoteFile>, CheckError> {
+    let network = |e: String| CheckError::Network(e);
+    let mut response = match ureq::get(MODEL_FILE_LIST_URL).call() {
+        Ok(response) => response,
+        // The whole repository is gone or closed.
+        Err(ureq::Error::StatusCode(401 | 403 | 404 | 410 | 451)) => {
+            return Err(CheckError::LayoutChanged)
+        }
+        Err(error) => return Err(network(error.to_string())),
+    };
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| network(e.to_string()))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| network(e.to_string()))?;
+    let mut files = BTreeMap::new();
+    for item in json.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+        let Some(path) = item["path"].as_str() else {
+            continue;
+        };
+        if !MODEL_FILES.contains(&path) {
+            continue;
+        }
+        // Large files are identified by the hash of their content, small
+        // ones by their object id; either changes when the file changes.
+        let id = item["lfs"]["oid"].as_str().or_else(|| item["oid"].as_str());
+        if let (Some(id), Some(size)) = (id, item["size"].as_u64()) {
+            files.insert(
+                path.to_owned(),
+                RemoteFile {
+                    id: id.to_owned(),
+                    size,
+                },
+            );
+        }
+    }
+    if files.len() != MODEL_FILES.len() {
+        return Err(CheckError::LayoutChanged);
+    }
+    Ok(files)
+}
+
+fn read_manifest() -> Manifest {
+    std::fs::read_to_string(model_dir().join(MANIFEST_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_manifest(manifest: &Manifest) {
+    if let Ok(text) = serde_json::to_string_pretty(manifest) {
+        let _ = std::fs::write(model_dir().join(MANIFEST_FILE), text);
+    }
+}
+
+// Returns the names of the model files that differ from the server copies.
+pub fn check_updates() -> Result<Vec<String>, CheckError> {
+    if std::env::var_os(MODEL_URL_VARIABLE).is_some() {
+        // A custom address has no file list to compare against.
+        return Ok(Vec::new());
+    }
+    let remote = remote_files()?;
+    let dir = model_dir();
+    let mut manifest = read_manifest();
+    let mut adopted = false;
+    let mut changed = Vec::new();
+    for name in MODEL_FILES {
+        let Some(file) = remote.get(name) else {
+            continue;
+        };
+        match manifest.get(name) {
+            Some(id) if *id == file.id => {}
+            Some(_) => changed.push(name.to_owned()),
+            None => {
+                // No record yet (the file was downloaded before records were
+                // kept): a matching size is taken as the current revision.
+                let local_size = std::fs::metadata(dir.join(name)).map(|m| m.len()).ok();
+                if local_size == Some(file.size) {
+                    manifest.insert(name.to_owned(), file.id.clone());
+                    adopted = true;
+                } else {
+                    changed.push(name.to_owned());
+                }
+            }
+        }
+    }
+    if adopted {
+        write_manifest(&manifest);
+    }
+    Ok(changed)
+}
+
+// New copies of changed files, downloaded next to the current ones.
+pub struct PendingUpdate {
+    ids: BTreeMap<String, String>,
+}
+
+fn update_path(name: &str) -> PathBuf {
+    model_dir().join(format!("{name}.new"))
+}
+
+// Downloads the changed files completely before anything is replaced, so a
+// failed or cancelled download leaves the working model untouched.
+pub fn download_updates(
+    files: &[String],
+    progress: &dyn Fn(&str, f32),
+) -> Result<PendingUpdate, DownloadError> {
+    let remote = remote_files().map_err(|error| match error {
+        CheckError::LayoutChanged => DownloadError::Unavailable,
+        CheckError::Network(message) => DownloadError::Failed(message),
+    })?;
+    let mut ids = BTreeMap::new();
+    for name in files {
+        let Some(file) = remote.get(name) else {
+            continue;
+        };
+        progress(name, 0.0);
+        download_to(name, &update_path(name), progress)?;
+        ids.insert(name.clone(), file.id.clone());
+    }
+    Ok(PendingUpdate { ids })
+}
+
+pub fn discard_updates(files: &[String]) {
+    for name in files {
+        let path = update_path(name);
+        let _ = std::fs::remove_file(format!("{}.part", path.display()));
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+impl PendingUpdate {
+    // Replaces the old files with the downloaded ones. The model must not be
+    // loaded while this runs.
+    pub fn apply(self) -> Result<(), String> {
+        let dir = model_dir();
+        let mut manifest = read_manifest();
+        for (name, id) in self.ids {
+            let target = dir.join(&name);
+            let _ = std::fs::remove_file(&target);
+            std::fs::rename(update_path(&name), &target).map_err(|e| format!("{name}: {e}"))?;
+            manifest.insert(name, id);
+            write_manifest(&manifest);
+        }
+        Ok(())
+    }
 }
 
 pub struct Engine {

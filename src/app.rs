@@ -6,7 +6,7 @@ use crate::i18n::{self, tr};
 use crate::overlay;
 use crate::settings::{self, Lang, Mode, Settings};
 use crate::winutil;
-use crate::worker::{self, Cmd, Shared, Status};
+use crate::worker::{self, Cmd, ModelCheck, Shared, Status};
 use eframe::egui;
 use egui::{Color32, CornerRadius, Margin, RichText, Stroke};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -16,7 +16,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 // The window has one fixed size; it is not resizable.
-pub const WINDOW_SIZE: [f32; 2] = [430.0, 750.0];
+pub const WINDOW_SIZE: [f32; 2] = [430.0, 790.0];
 
 const MENU_SHOW: &str = "show";
 const MENU_QUIT: &str = "quit";
@@ -65,7 +65,11 @@ enum Light {
 
 fn light_of(status: &Status) -> Light {
     match status {
-        Status::Downloading { .. } | Status::Offline | Status::Cancelled | Status::Loading => {
+        Status::Downloading { .. }
+        | Status::Updating { .. }
+        | Status::Offline
+        | Status::Cancelled
+        | Status::Loading => {
             Light::Busy
         }
         Status::Ready => Light::Ready,
@@ -90,6 +94,11 @@ fn status_text(status: &Status) -> String {
         Status::Downloading { pct, .. } => format!(
             "{} {:.0}%",
             tr("загрузка модели", "downloading the model"),
+            pct * 100.0
+        ),
+        Status::Updating { pct, .. } => format!(
+            "{} {:.0}%",
+            tr("обновление модели", "updating the model"),
             pct * 100.0
         ),
         Status::Offline => tr("жду интернет для загрузки модели", "waiting for the network").to_owned(),
@@ -325,6 +334,10 @@ pub struct App {
     autostart: bool,
     error: String,
     background: egui::TextureHandle,
+    // Changed model files waiting for the user's answer in the update dialog.
+    update_prompt: Option<Vec<String>>,
+    // The dialog is shown once per start, or again after a manual check.
+    update_prompted: bool,
     // When the user pressed Cancel during the model download.
     cancel_requested: Option<Instant>,
     // Entry whose Copy button currently shows a check mark, and since when.
@@ -419,6 +432,8 @@ impl App {
                 egui::ColorImage::from_rgba_unmultiplied(BACKGROUND_SIZE, BACKGROUND_PIXELS),
                 egui::TextureOptions::LINEAR,
             ),
+            update_prompt: None,
+            update_prompted: false,
             cancel_requested: None,
             copied: None,
             hide_frames: if start_hidden { 2 } else { 0 },
@@ -615,6 +630,18 @@ impl App {
             Status::Cancelled => {
                 ui.label(tr("Загрузка отменена", "Download cancelled"));
             }
+            Status::Updating { file, pct } => {
+                ui.label(tr(
+                    "Обновляю модель распознавания",
+                    "Updating the speech model",
+                ));
+                ui.add(egui::ProgressBar::new(*pct).fill(ACCENT).desired_height(6.0));
+                hint(ui, &format!("{file}, {:.0}%", pct * 100.0));
+                // Stops only the update; the current model stays in place.
+                if ui.button(tr("Отмена", "Cancel")).clicked() {
+                    engine::cancel_download();
+                }
+            }
             Status::Unavailable => {
                 ui.label(
                     RichText::new(tr(
@@ -807,6 +834,7 @@ impl App {
 
         let mut changed = false;
         let mut change_folder = false;
+        let mut check_model = false;
         egui::ScrollArea::vertical()
             .id_salt("settings")
             .auto_shrink([false, false])
@@ -1014,6 +1042,50 @@ impl App {
                         change_folder = true;
                     }
                     ui.separator();
+                    let model_check = self
+                        .shared
+                        .lock()
+                        .map(|s| s.model_check.clone())
+                        .unwrap_or(ModelCheck::Idle);
+                    let mut check_now = false;
+                    row(ui, tr("Модель распознавания", "Speech model"), |ui| {
+                        let busy = model_check == ModelCheck::Checking;
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::Button::new(
+                                    RichText::new(tr("Проверить обновление", "Check for update"))
+                                        .small(),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            check_now = true;
+                        }
+                    });
+                    let state = match model_check {
+                        ModelCheck::Idle => "",
+                        ModelCheck::Checking => tr("Проверяю", "Checking"),
+                        ModelCheck::UpToDate => tr("Модель актуальна", "The model is up to date"),
+                        ModelCheck::Available(_) => {
+                            tr("Доступна обновлённая модель", "An updated model is available")
+                        }
+                        ModelCheck::Failed => tr(
+                            "Не удалось проверить: нет соединения с сервером",
+                            "Could not check: no connection to the server",
+                        ),
+                        ModelCheck::LayoutChanged => tr(
+                            "Состав файлов модели на сервере изменился. Текущая модель работает, для новой нужна новая версия программы.",
+                            "The set of model files on the server has changed. The current model keeps working; a new one needs a newer version of the app.",
+                        ),
+                    };
+                    if !state.is_empty() {
+                        hint(ui, state);
+                    }
+                    if check_now {
+                        check_model = true;
+                    }
+                    ui.separator();
                     row(ui, tr("Язык интерфейса", "Interface language"), |ui| {
                         changed |= ui
                             .selectable_value(&mut settings.language, Lang::En, "English")
@@ -1034,6 +1106,11 @@ impl App {
         }
         if change_folder {
             self.change_data_folder();
+        }
+        if check_model {
+            // A manual check may show the update dialog again.
+            self.update_prompted = false;
+            let _ = self.tx.send(Cmd::CheckModel);
         }
     }
 
@@ -1083,10 +1160,25 @@ impl eframe::App for App {
             self.apply_capture(captured);
         }
 
-        let (status, rev) = match self.shared.lock() {
-            Ok(shared) => (shared.status.clone(), shared.history_rev),
+        let (status, rev, model_check) = match self.shared.lock() {
+            Ok(shared) => (
+                shared.status.clone(),
+                shared.history_rev,
+                shared.model_check.clone(),
+            ),
             Err(_) => return,
         };
+
+        // A changed model: bring the window up and ask once.
+        if let ModelCheck::Available(files) = model_check {
+            if !self.update_prompted {
+                self.update_prompted = true;
+                self.update_prompt = Some(files);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
         if let Some(at) = self.cancel_requested {
             // The worker confirms once the files are removed. If the network
             // call is stuck it cannot answer, so give up waiting after a while.
@@ -1142,6 +1234,40 @@ impl eframe::App for App {
             Ok(shared) => (shared.status.clone(), shared.note.clone()),
             Err(_) => (Status::Error("internal error".to_owned()), String::new()),
         };
+
+        if self.update_prompt.is_some() {
+            let mut answer: Option<bool> = None;
+            egui::Modal::new(egui::Id::unique("model_update")).show(&ctx, |ui| {
+                ui.set_width(300.0);
+                ui.label(
+                    RichText::new(tr(
+                        "Доступна обновлённая модель",
+                        "An updated model is available",
+                    ))
+                    .size(16.0)
+                    .strong(),
+                );
+                ui.label(tr(
+                    "Файлы модели распознавания на сервере изменились. Обновить?",
+                    "The speech model files on the server have changed. Update?",
+                ));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.button(tr("Да", "Yes")).clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button(tr("Нет", "No")).clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+            if let Some(accepted) = answer {
+                let files = self.update_prompt.take().unwrap_or_default();
+                if accepted {
+                    let _ = self.tx.send(Cmd::UpdateModel(files));
+                }
+            }
+        }
 
         egui::CentralPanel::default()
             .frame(

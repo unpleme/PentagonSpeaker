@@ -49,6 +49,31 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    // Diagnostic: compare the model files with the server and write the
+    // names of the changed ones to the given file, without the interface.
+    if let Some(index) = args.iter().position(|a| a == "--check-model") {
+        let path = args.get(index + 1).cloned().unwrap_or_default();
+        // With --apply the changed files are also downloaded and installed.
+        let apply = args.iter().any(|a| a == "--apply");
+        let report = match engine::check_updates() {
+            Ok(changed) if changed.is_empty() => "up to date\n".to_owned(),
+            Ok(changed) if apply => {
+                let installed = engine::download_updates(&changed, &|_, _| {})
+                    .map_err(|_| "download failed".to_owned())
+                    .and_then(|pending| pending.apply());
+                match installed {
+                    Ok(()) => format!("updated: {}\n", changed.join(", ")),
+                    Err(error) => format!("changed: {}\nerror={error}\n", changed.join(", ")),
+                }
+            }
+            Ok(changed) => format!("changed: {}\n", changed.join(", ")),
+            Err(engine::CheckError::LayoutChanged) => "layout changed\n".to_owned(),
+            Err(engine::CheckError::Network(error)) => format!("error={error}\n"),
+        };
+        let _ = std::fs::write(path, report);
+        return Ok(());
+    }
+
     if !winutil::acquire_single_instance() {
         i18n::set_language(settings::Settings::load().language);
         winutil::message_box(

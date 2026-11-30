@@ -35,6 +35,12 @@ By default in `%LOCALAPPDATA%\PentagonSpeaker`:
 
 The folder for settings, history and the model can be changed in the settings.
 
+## Model updates
+
+On every start the app compares its model files with the copies on the server, in the background. If a file has changed there, a dialog asks whether to update. Only the changed files are downloaded, and the current model keeps working until the new files are complete. The same check can be started from the settings.
+
+This detects new revisions of the same model. A different model, published at another address, needs a new version of the app.
+
 ## If the model cannot be downloaded
 
 The model is downloaded from the Hugging Face repository listed in Credits. If that address stops working, the app says that the model is unavailable. Two ways around it:
@@ -47,6 +53,7 @@ The model is downloaded from the Hugging Face repository listed in Credits. If t
 - `--hidden`: start in the tray without showing the window
 - `--settings`: open the settings view on start
 - `--transcribe <file.wav>`: transcribe a 16 kHz mono WAV file and write the result to `<file.wav>.txt`
+- `--check-model <report.txt>`: compare the model files with the server and write the result to the report file; add `--apply` to also download and install the changed files
 
 ## Build
 

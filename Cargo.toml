@@ -1,6 +1,6 @@
 [package]
 name = "pentagonspeaker"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Local voice dictation for Windows: speak, get text in the clipboard"
